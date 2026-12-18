@@ -173,7 +173,9 @@ impl SpawnProxy {
                         let buf = rewritten.into_bytes();
                         let mut builder = Response::builder()
                             .status(status)
-                            .header("content-length", HeaderValue::from(buf.len()));
+                            .header("content-length", HeaderValue::from(buf.len()))
+                            // Patched scripts must not stay in browser caches.
+                            .header("cache-control", "no-store");
                         // Add content-type header
                         if let Ok(ct) = content_type.parse::<HeaderValue>() {
                             builder = builder.header("content-type", ct);
@@ -352,8 +354,8 @@ fn rewrite_text(text: &str) -> String {
         .map(|h| format!("\"{}\"", h))
         .collect();
     s = s.replace(
-        "let o=[\"spawn.co\"]",
-        &format!("let o=[\"spawn.co\",{}]", extra.join(",")),
+        "=[\"spawn.co\"]",
+        &format!("=[\"spawn.co\",{}]", extra.join(",")),
     );
 
     s
