@@ -23,21 +23,30 @@ mod store;
 use store::{hash_password, new_token, verify_password, Store, User};
 
 const SPAWN_HOST: &str = "www.spawn.co";
-const UPSTREAM_HOST: &str = "spawn-upstream-h7vhp7.freebuff.site";
 const SPAWN_SCHEME: &str = "https";
 const SESSION_COOKIE: &str = "spawn_sid";
 // Public address of this site. OAuth redirects are sent back here.
 const PUBLIC_ORIGIN: &str = "https://spawn-rust.onrender.com";
 // Spawn's page scripts only allow sign-in on spawn.co. The proxy adds this
 // site's host names to that allow-list in the patched script text.
-const EXTRA_ALLOWED_HOSTS: [&str; 3] = [
+const EXTRA_ALLOWED_HOSTS: [&str; 4] = [
     "spawn-rust.onrender.com",
+    "spawn-rust-new.onrender.com",
     "spawn-rust-h8rqq2.freebuff.site",
     "spawn-rust-h8rqq2-preview.freebuff.site",
 ];
+// Worker that fetches spawn.co without the Render IP ban.
+const UPSTREAM_HOSTNAME: &str = "spawn-upstream-h7vhp7.freebuff.site";
+const UPSTREAM_HOST: &str = "https://spawn-upstream-h7vhp7.freebuff.site";
 
 fn spawn_url(path: &str) -> String {
-    format!("{}://{}{}", SPAWN_SCHEME, UPSTREAM_HOST, path)
+    // Cloudflare shows a phishing warning on the worker's root URL, so never
+    // request it. www.spawn.co paths go through the worker's /__h/ relay.
+    if path.starts_with("/__h/") || path.starts_with("/__wall") || path.starts_with("/auth/") {
+        format!("{}{}", UPSTREAM_HOST, path)
+    } else {
+        format!("{}/__h/{}{}", UPSTREAM_HOST, SPAWN_HOST, path)
+    }
 }
 
 #[derive(Clone)]
@@ -112,6 +121,8 @@ impl SpawnProxy {
         // spawn.co checks the Origin header on its API routes (sign-in, session,
         // Savi). The browser sends this site's origin, so send spawn.co's own.
         req = req.header("origin", format!("{}://{}", SPAWN_SCHEME, SPAWN_HOST));
+        // Tell the worker which public site OAuth should return to.
+        req = req.header("x-spawn-public-origin", PUBLIC_ORIGIN);
         if let Some(c) = upstream_cookie {
             req = req.header("cookie", c);
         }
@@ -125,7 +136,6 @@ impl SpawnProxy {
 
         match req.send().await {
             Ok(resp) => {
-                eprintln!("DEBUG: got response for {}, status={}", url, resp.status());
                 let status = resp.status();
                 let mut out_headers = HeaderMap::new();
                 let mut out_cookies: Vec<String> = Vec::new();
@@ -170,7 +180,6 @@ impl SpawnProxy {
                     headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string()
                 };
                 let body = resp.bytes().await.map_err(|e| e.to_string())?;
-                eprintln!("DEBUG: body len={}, content_type={}", body.len(), content_type);
 
                 // For textual content, rewrite URLs in the text
                 if is_textual(&content_type) {
@@ -187,6 +196,12 @@ impl SpawnProxy {
                             .status(status)
                             .header("content-length", HeaderValue::from(buf.len()))
                             .header("cache-control", "no-store");
+                        // Mark session cookies as Secure on this HTTPS site.
+                        for c in out_cookies.iter_mut() {
+                            if !c.to_ascii_lowercase().contains("secure") {
+                                c.push_str("; Secure");
+                            }
+                        }
                         // Add content-type header
                         if let Ok(ct) = content_type.parse::<HeaderValue>() {
                             builder = builder.header("content-type", ct);
@@ -208,6 +223,12 @@ impl SpawnProxy {
                 let mut builder = Response::builder()
                     .status(status)
                     .header("content-length", HeaderValue::from(body.len()));
+                // Mark session cookies as Secure on this HTTPS site.
+                for c in out_cookies.iter_mut() {
+                    if !c.to_ascii_lowercase().contains("secure") {
+                        c.push_str("; Secure");
+                    }
+                }
                 // Add content-type header
                 if let Ok(ct) = content_type.parse::<HeaderValue>() {
                     builder = builder.header("content-type", ct);
@@ -399,14 +420,13 @@ async fn tunnel_websocket(
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("GET {} HTTP/1.1", path));
-    let mut has_host = false;
     let mut has_connection = false;
     let mut has_upgrade = false;
     for (name, value) in headers.iter() {
         let n = name.as_str();
         let lower = n.to_lowercase();
         if lower == "host" {
-            has_host = true;
+            continue;
         }
         if lower == "connection" {
             has_connection = true;
@@ -420,7 +440,7 @@ async fn tunnel_websocket(
         let Ok(v) = value.to_str() else { continue };
         let mapped = if lower == "origin" {
             if v.contains("spawn-rust") || v.contains("freebuff.site") {
-                format!("https://{}", host)
+                format!("https://{}", SPAWN_HOST)
             } else {
                 v.to_string()
             }
@@ -431,10 +451,8 @@ async fn tunnel_websocket(
         };
         lines.push(format!("{}: {}", n, mapped));
     }
-    if !has_host {
-        // insert Host after request line
-        lines.insert(1, format!("Host: {}", host));
-    }
+    // Always send the relay host, not the browser's site host.
+    lines.insert(1, format!("Host: {}", host));
     if !has_connection {
         lines.push("Connection: Upgrade".to_string());
     }
@@ -687,7 +705,8 @@ async fn games_list_api(State(state): State<SpawnProxy>) -> Response {
                         "created_at": g.created_at,
                         "play": format!("/play/{}", g.slug)
                     })
-                })
+                }
+                )
                 .collect();
             json_response(StatusCode::OK, json!({ "games": items }), None)
         }
@@ -813,12 +832,24 @@ async fn proxy_handler(
 ) -> Result<Response, (StatusCode, String)> {
     let method = req.method().clone();
     // Keep the query string: /_next/image?url=... and /api/share/card-word?link=... need it.
-    let path = req
+    let mut path = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
     let headers = req.headers().clone();
+
+    // Google OAuth redirects to kiln.spawn.co/auth/v1/callback, not www.spawn.co.
+    // Map /auth/callback to the kiln.spawn.co path so the upstream /__h/ handler
+    // fetches kiln.spawn.co through the worker (which rewrites redirect_to from
+    // env.PUBLIC_ORIGIN and preserves cookies).
+    if path.starts_with("/auth/callback") {
+        let query = match path.find('?') {
+            Some(i) => &path[i..],
+            None => "",
+        };
+        path = format!("/__h/kiln.spawn.co/auth/v1/callback{}", query);
+    }
 
     // Tunnel WebSocket upgrades to the matching Spawn host.
     let is_ws = headers
@@ -833,8 +864,22 @@ async fn proxy_handler(
             let state = state.clone();
             tokio::spawn(async move {
                 let _ = state;
+                // Send the upgrade to the worker with the same relay path as HTTP.
+                let full = spawn_url(&ws_path);
+                let relay_path = full
+                    .strip_prefix("https://")
+                    .and_then(|rest| rest.find('/').map(|i| rest[i..].to_string()))
+                    .unwrap_or(ws_path);
                 match on_upgrade.await {
-                    Ok(upgraded) => tunnel_websocket(upgraded, UPSTREAM_HOST.to_string(), ws_path, headers).await,
+                    Ok(upgraded) => {
+                        tunnel_websocket(
+                            upgraded,
+                            UPSTREAM_HOSTNAME.to_string(),
+                            relay_path,
+                            headers,
+                        )
+                        .await
+                    }
                     Err(_) => {}
                 }
             });
@@ -850,46 +895,12 @@ async fn proxy_handler(
     let body = axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    if path.starts_with("/__wall") {
-        let wall_path = path.strip_prefix("/__wall").unwrap_or("/");
-        let url = format!("https://wall.spawn.co{}", wall_path);
-        match state.client.get(&url).send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                let body = resp.bytes().await.map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-                Ok(Response::builder()
-                    .status(status)
-                    .header("content-type", "text/html; charset=utf-8")
-                    .body(Body::from(body))
-                    .unwrap())
-            }
-            Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
-        }
-    } else if path.starts_with("/__h/") {
-        let rest = path.strip_prefix("/__h/").unwrap_or("/");
-        let slash_pos = rest.find('/').unwrap_or(rest.len());
-        let host = &rest[..slash_pos];
-        let sub_path = if slash_pos < rest.len() { &rest[slash_pos..] } else { "/" };
-        let url = format!("https://{}{}", host, sub_path);
-        match state.client.get(&url).send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
-                let body = resp.bytes().await.map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-                Ok(Response::builder()
-                    .status(status)
-                    .header("content-type", ct)
-                    .body(Body::from(body))
-                    .unwrap())
-            }
-            Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
-        }
-    } else {
-        state
-            .fetch(&method, &path, &headers, body)
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e))
-    }
+    // /__h/... and /__wall/... also go through the worker so they use the
+    // unbanned route.
+    state
+        .fetch(&method, &path, &headers, body)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))
 }
 
 #[tokio::main]
