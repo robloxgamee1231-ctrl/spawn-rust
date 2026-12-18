@@ -143,7 +143,8 @@ impl SpawnProxy {
                         "cross-origin-resource-policy" | "origin-agent-cluster" |
                         "reporting-endpoints" | "report-to" | "nel" | "alt-svc" |
                         "content-encoding" | "transfer-encoding" | "content-length" |
-                        "content-type" | "connection" | "keep-alive" | "set-cookie"
+                        "content-type" | "connection" | "keep-alive" | "set-cookie" |
+                        "cache-control" | "etag" | "last-modified" | "expires" | "age"
                     ) {
                         continue;
                     }
@@ -196,7 +197,8 @@ impl SpawnProxy {
                 // Binary content: just forward as-is
                 let mut builder = Response::builder()
                     .status(status)
-                    .header("content-length", HeaderValue::from(body.len()));
+                    .header("content-length", HeaderValue::from(body.len()))
+                    .header("cache-control", "no-store");
                 // Add content-type header
                 if let Ok(ct) = content_type.parse::<HeaderValue>() {
                     builder = builder.header("content-type", ct);
