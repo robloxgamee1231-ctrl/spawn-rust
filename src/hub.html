@@ -59,6 +59,7 @@
   <span class="tag">spawn.co served through the Rust site</span>
   <div class="spacer"></div>
   <span class="status" id="status">Pick a game</span>
+  <a class="btn" href="/studio">Studio</a>
   <a class="btn" href="/" target="_blank" rel="noopener">Spawn home</a>
   <button class="btn" id="reload" type="button">Reload</button>
   <button class="btn primary" id="full" type="button">Full screen</button>
@@ -67,13 +68,15 @@
   <aside>
     <h2>Games on Spawn</h2>
     <div id="games"></div>
+    <h2 style="margin-top:16px">Made on this site</h2>
+    <div id="community"><p class="hint">Loading games...</p></div>
     <h2 style="margin-top:16px">Any Spawn game path</h2>
     <div class="urlbox">
       <input id="path" placeholder="/@retro/underground-warfare" autocomplete="off" spellcheck="false">
       <button class="btn" id="go" type="button">Play</button>
     </div>
     <p class="hint">
-      Each game opens in the frame from this same site (localhost:3000). The Rust server fetches
+      Each game opens in the frame from this same site. The Rust server fetches
       the game page and API calls from spawn.co. WebGPU games need a browser with WebGPU.
     </p>
   </aside>
@@ -115,7 +118,7 @@
     if (/^https?:\/\//i.test(p)) { try { const u = new URL(p); p = u.pathname + u.search; } catch {} }
     if (!p.startsWith("/")) p = "/" + p;
     current = p;
-    // Iframe src is a same-origin path: localhost:3000/<path> when served on localhost:3000.
+    // Iframe src is a same-origin path, so it loads from this Rust site.
     frame.src = p;
     stage.classList.add("playing");
     statusEl.textContent = title ? "Playing: " + title : "Playing: " + p;
@@ -135,6 +138,34 @@
     b.addEventListener("click", () => play(g.path, g.title));
     list.appendChild(b);
   }
+
+  async function loadCommunity() {
+    const box = document.getElementById("community");
+    try {
+      const res = await fetch("/api/games");
+      const data = await res.json();
+      const items = (data && data.games) || [];
+      box.innerHTML = "";
+      if (!items.length) {
+        box.innerHTML = '<p class="hint">No games yet. Open <a href="/studio" style="color:var(--accent)">Studio</a> to make one.</p>';
+        return;
+      }
+      for (const g of items) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "game";
+        b.dataset.path = "/play/" + g.slug;
+        b.innerHTML = `<span class="art" style="background:#ffd23f">${String(g.title || "G").slice(0, 1).toUpperCase()}</span><span><b></b><small></small></span>`;
+        b.querySelector("b").textContent = g.title;
+        b.querySelector("small").textContent = "by " + g.author;
+        b.addEventListener("click", () => play("/play/" + g.slug, g.title));
+        box.appendChild(b);
+      }
+    } catch {
+      box.innerHTML = '<p class="hint">Could not load games.</p>';
+    }
+  }
+  loadCommunity();
 
   document.getElementById("go").addEventListener("click", () => play(pathInput.value, ""));
   pathInput.addEventListener("keydown", (e) => { if (e.key === "Enter") play(pathInput.value, ""); });
