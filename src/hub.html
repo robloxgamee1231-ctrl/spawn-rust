@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spawn Hub — play on this site</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d12; --panel:#141821; --line:#252b38; --text:#eef1f6; --muted:#9aa4b6; --accent:#ffd23f; --accent-text:#111; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, Arial, sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  header { display: flex; align-items: center; gap: 14px; padding: 12px 18px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  .brand { font-weight: 800; letter-spacing: .08em; font-size: 15px; }
+  .brand span { color: var(--accent); }
+  .tag { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; }
+  .spacer { flex: 1; }
+  a.btn, button.btn { appearance: none; border: 1px solid var(--line); background: #1c2230; color: var(--text); border-radius: 9px; padding: 8px 12px; font-size: 13px; font-weight: 600; text-decoration: none; cursor: pointer; }
+  a.btn:hover, button.btn:hover { border-color: #3a4560; background: #232b3d; }
+  a.btn.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  main { flex: 1; display: grid; grid-template-columns: 300px 1fr; min-height: 0; }
+  aside { border-right: 1px solid var(--line); background: #10141c; overflow-y: auto; padding: 14px; }
+  aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); margin: 4px 0 10px; }
+  .game { width: 100%; text-align: left; display: flex; align-items: center; gap: 12px; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; cursor: pointer; }
+  .game:hover { border-color: #46526e; }
+  .game.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .art { width: 44px; height: 44px; border-radius: 10px; flex: none; display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #0b0d12; }
+  .game b { display: block; font-size: 14px; }
+  .game small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .urlbox { display: flex; gap: 8px; margin: 14px 0 6px; }
+  .urlbox input { flex: 1; min-width: 0; background: #0b0e14; border: 1px solid var(--line); color: var(--text); border-radius: 9px; padding: 8px 10px; font-size: 13px; }
+  .hint { font-size: 12px; color: var(--muted); line-height: 1.45; margin: 8px 0 0; }
+  .stage { position: relative; background: #05070a; min-width: 0; min-height: 0; }
+  .placeholder { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; }
+  .placeholder h1 { font-size: 26px; margin: 0 0 8px; }
+  .placeholder p { color: var(--muted); max-width: 520px; margin: 0 auto; line-height: 1.5; }
+  iframe#player { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; display: none; }
+  .stage.playing .placeholder { display: none; }
+  .stage.playing iframe#player { display: block; }
+  .status { font-size: 12px; color: var(--muted); }
+  @media (max-width: 820px) {
+    main { grid-template-columns: 148px 1fr; }
+    aside { padding: 10px 8px; }
+    aside h2 { font-size: 10px; }
+    .game { padding: 7px 8px; gap: 8px; }
+    .game small { display: none; }
+    .game b { font-size: 12px; line-height: 1.25; }
+    .art { width: 30px; height: 30px; font-size: 13px; border-radius: 8px; }
+    .hint { display: none; }
+    .urlbox { flex-direction: column; }
+    header { gap: 8px; padding: 8px 10px; }
+    .brand { font-size: 12px; }
+    .tag, .status { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">SPAWN<span>.</span>HUB</div>
+  <span class="tag">spawn.co served through the Rust site</span>
+  <div class="spacer"></div>
+  <span class="status" id="status">Pick a game</span>
+  <a class="btn" href="/" target="_blank" rel="noopener">Spawn home</a>
+  <button class="btn" id="reload" type="button">Reload</button>
+  <button class="btn primary" id="full" type="button">Full screen</button>
+</header>
+<main>
+  <aside>
+    <h2>Games on Spawn</h2>
+    <div id="games"></div>
+    <h2 style="margin-top:16px">Any Spawn game path</h2>
+    <div class="urlbox">
+      <input id="path" placeholder="/@retro/underground-warfare" autocomplete="off" spellcheck="false">
+      <button class="btn" id="go" type="button">Play</button>
+    </div>
+    <p class="hint">
+      Each game opens in the frame from this same site (localhost:3000). The Rust server fetches
+      the game page and API calls from spawn.co. WebGPU games need a browser with WebGPU.
+    </p>
+  </aside>
+  <section class="stage" id="stage">
+    <div class="placeholder">
+      <div>
+        <h1>Play Spawn games here</h1>
+        <p>Choose a game on the left. It opens from spawn.co, proxied through this Rust site, so it plays inside this page.</p>
+      </div>
+    </div>
+    <iframe id="player" title="Spawn game" allow="fullscreen; gamepad; autoplay; clipboard-read; clipboard-write; encrypted-media; picture-in-picture; accelerometer; gyroscope; microphone; camera; midi; display-capture; xr-spatial-tracking" allowfullscreen></iframe>
+  </section>
+</main>
+<script>
+  const games = [
+    { title: "underground warfare 2", by: "@retro", path: "/@retro/underground-warfare", color: "#f5b942", letter: "U" },
+    { title: "earth (modded)", by: "@spawn", path: "/@spawn/earth-modded", color: "#5fd38d", letter: "E" },
+    { title: "streamer brawl", by: "@hitbox", path: "/@hitbox/streamer-brawl", color: "#7aa7ff", letter: "S" },
+    { title: "aftershock", by: "@mattshumer", path: "/@mattshumer/aftershock", color: "#ff8a65", letter: "A" },
+    { title: "offpulse", by: "@chucky", path: "/@chucky/offpulse", color: "#d58bff", letter: "O" },
+    { title: "real american football", by: "@whoami", path: "/@whoami/real-american-football", color: "#ff6b6b", letter: "F" },
+    { title: "massive warfare", by: "@sakidev", path: "/@sakidev/massive-warfare", color: "#4dd0e1", letter: "M" },
+    { title: "cheatcode", by: "@cashie", path: "/@cashie/cheatcode", color: "#ffd54f", letter: "C" },
+    { title: "fernlight 2", by: "@jure", path: "/@jure/fernlight-2", color: "#81c784", letter: "F" },
+    { title: "wings of alvera", by: "@enfeul", path: "/@enfeul/wings-of-alvera", color: "#ba68c8", letter: "W" },
+    { title: "the world of hoodcraft", by: "@izkimar", path: "/@izkimar/the-world-of-hoodcraft", color: "#a1887f", letter: "H" },
+    { title: "paper falls", by: "@117", path: "/@117/paper-falls", color: "#90a4ae", letter: "P" }
+  ];
+  const list = document.getElementById("games");
+  const stage = document.getElementById("stage");
+  const frame = document.getElementById("player");
+  const statusEl = document.getElementById("status");
+  const pathInput = document.getElementById("path");
+  let current = null;
+
+  function play(path, title) {
+    let p = String(path || "").trim();
+    if (!p) return;
+    if (/^https?:\/\//i.test(p)) { try { const u = new URL(p); p = u.pathname + u.search; } catch {} }
+    if (!p.startsWith("/")) p = "/" + p;
+    current = p;
+    // Iframe src is a same-origin path: localhost:3000/<path> when served on localhost:3000.
+    frame.src = p;
+    stage.classList.add("playing");
+    statusEl.textContent = title ? "Playing: " + title : "Playing: " + p;
+    pathInput.value = p;
+    for (const el of list.querySelectorAll(".game")) el.classList.toggle("active", el.dataset.path === p);
+    try { history.replaceState(null, "", "#play=" + encodeURIComponent(p)); } catch {}
+  }
+
+  for (const g of games) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "game";
+    b.dataset.path = g.path;
+    b.innerHTML = `<span class="art" style="background:${g.color}">${g.letter}</span><span><b></b><small></small></span>`;
+    b.querySelector("b").textContent = g.title;
+    b.querySelector("small").textContent = g.by + " · " + g.path;
+    b.addEventListener("click", () => play(g.path, g.title));
+    list.appendChild(b);
+  }
+
+  document.getElementById("go").addEventListener("click", () => play(pathInput.value, ""));
+  pathInput.addEventListener("keydown", (e) => { if (e.key === "Enter") play(pathInput.value, ""); });
+  document.getElementById("reload").addEventListener("click", () => { if (frame.getAttribute("src")) frame.src = frame.src; });
+  document.getElementById("full").addEventListener("click", () => {
+    const el = document.documentElement;
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (el.requestFullscreen) el.requestFullscreen();
+  });
+
+  const m = /^#play=(.+)$/.exec(location.hash);
+  if (m) {
+    const p = decodeURIComponent(m[1]);
+    const g = games.find((x) => x.path === p);
+    play(p, g ? g.title : "");
+  }
+  window.addEventListener("hashchange", () => {
+    const mm = /^#play=(.+)$/.exec(location.hash);
+    if (mm) {
+      const p = decodeURIComponent(mm[1]);
+      if (p !== current) play(p, (games.find((x) => x.path === p) || {}).title || "");
+    }
+  });
+</script>
+</body>
+</html>
