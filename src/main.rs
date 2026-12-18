@@ -9,10 +9,15 @@ use axum::{
     routing::{any, get, post},
     Json, Router,
 };
+use hyper::upgrade::OnUpgrade;
 use reqwest::Client as HttpClient;
+use rustls::ClientConfig;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::TlsConnector;
 
 mod store;
 use store::{hash_password, new_token, verify_password, Store, User};
@@ -143,8 +148,7 @@ impl SpawnProxy {
                         "cross-origin-resource-policy" | "origin-agent-cluster" |
                         "reporting-endpoints" | "report-to" | "nel" | "alt-svc" |
                         "content-encoding" | "transfer-encoding" | "content-length" |
-                        "content-type" | "connection" | "keep-alive" | "set-cookie" |
-                        "cache-control" | "etag" | "last-modified" | "expires" | "age"
+                        "content-type" | "connection" | "keep-alive" | "set-cookie"
                     ) {
                         continue;
                     }
@@ -172,10 +176,15 @@ impl SpawnProxy {
                     if let Ok(text) = String::from_utf8(body.to_vec()) {
                         let rewritten = rewrite_text(&text);
                         let buf = rewritten.into_bytes();
+                        // Patched text must not stay in browser caches.
+                        out_headers.remove("cache-control");
+                        out_headers.remove("etag");
+                        out_headers.remove("last-modified");
+                        out_headers.remove("expires");
+                        out_headers.remove("age");
                         let mut builder = Response::builder()
                             .status(status)
                             .header("content-length", HeaderValue::from(buf.len()))
-                            // Patched scripts must not stay in browser caches.
                             .header("cache-control", "no-store");
                         // Add content-type header
                         if let Ok(ct) = content_type.parse::<HeaderValue>() {
@@ -194,11 +203,10 @@ impl SpawnProxy {
                     // If not valid UTF-8, fall through to binary handling
                 }
 
-                // Binary content: just forward as-is
+                // Binary content (images etc.): keep upstream cache headers.
                 let mut builder = Response::builder()
                     .status(status)
-                    .header("content-length", HeaderValue::from(body.len()))
-                    .header("cache-control", "no-store");
+                    .header("content-length", HeaderValue::from(body.len()));
                 // Add content-type header
                 if let Ok(ct) = content_type.parse::<HeaderValue>() {
                     builder = builder.header("content-type", ct);
@@ -350,7 +358,7 @@ fn rewrite_text(text: &str) -> String {
     s = s.replace("https://play.spawn.co", &format!("{}//__h/play.spawn.co", origin));
 
     // Spawn's sign-in door refuses to open on host names other than spawn.co.
-    // Add this site's host names to that list so sign-in works here too.
+    // Add this site's host names to that allow-list in that patched script text.
     let extra: Vec<String> = EXTRA_ALLOWED_HOSTS
         .iter()
         .map(|h| format!("\"{}\"", h))
@@ -361,6 +369,145 @@ fn rewrite_text(text: &str) -> String {
     );
 
     s
+}
+
+fn ws_upstream(path: &str) -> (String, String) {
+    if path.starts_with("/__wall") {
+        let rest = path.strip_prefix("/__wall").unwrap_or("/");
+        let (p, q) = match rest.find('?') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let p = if p.is_empty() { "/" } else { p };
+        return ("wall.spawn.co".to_string(), format!("{}{}", p, q));
+    }
+    if path.starts_with("/__h/") {
+        let rest = path.strip_prefix("/__h/").unwrap_or("/");
+        let (rest_no_q, q) = match rest.find('?') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let slash = rest_no_q.find('/').unwrap_or(rest_no_q.len());
+        let host = &rest_no_q[..slash];
+        let sub = if slash < rest_no_q.len() {
+            &rest_no_q[slash..]
+        } else {
+            "/"
+        };
+        return (host.to_string(), format!("{}{}", sub, q));
+    }
+    (SPAWN_HOST.to_string(), path.to_string())
+}
+
+async fn tunnel_websocket(
+    upgraded: hyper::upgrade::Upgraded,
+    host: String,
+    path: String,
+    headers: HeaderMap,
+) {
+    let tcp = match tokio::net::TcpStream::connect(format!("{}:443", host)).await {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(config));
+    let server_name = match rustls::pki_types::ServerName::try_from(host.clone()) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut upstream = match connector.connect(server_name, tcp).await {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("GET {} HTTP/1.1", path));
+    let mut has_host = false;
+    let mut has_connection = false;
+    let mut has_upgrade = false;
+    for (name, value) in headers.iter() {
+        let n = name.as_str();
+        let lower = n.to_lowercase();
+        if lower == "host" {
+            has_host = true;
+        }
+        if lower == "connection" {
+            has_connection = true;
+        }
+        if lower == "upgrade" {
+            has_upgrade = true;
+        }
+        if lower == "content-length" {
+            continue;
+        }
+        let Ok(v) = value.to_str() else { continue };
+        let mapped = if lower == "origin" {
+            if v.contains("spawn-rust") || v.contains("freebuff.site") {
+                format!("https://{}", host)
+            } else {
+                v.to_string()
+            }
+        } else if lower == "referer" {
+            map_referer(v)
+        } else {
+            v.to_string()
+        };
+        lines.push(format!("{}: {}", n, mapped));
+    }
+    if !has_host {
+        // insert Host after request line
+        lines.insert(1, format!("Host: {}", host));
+    }
+    if !has_connection {
+        lines.push("Connection: Upgrade".to_string());
+    }
+    if !has_upgrade {
+        lines.push("Upgrade: websocket".to_string());
+    }
+    lines.push(String::new());
+    lines.push(String::new());
+    if upstream.write_all(lines.join("\r\n").as_bytes()).await.is_err() {
+        return;
+    }
+
+    // Read upstream response headers.
+    let mut buf = [0u8; 4096];
+    let mut collected: Vec<u8> = Vec::new();
+    loop {
+        match upstream.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                collected.extend_from_slice(&buf[..n]);
+                if collected.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+                if collected.len() > 65536 {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let header_end = collected
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(collected.len());
+    let leftover = collected[header_end..].to_vec();
+
+    let client = hyper_util::rt::TokioIo::new(upgraded);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut up_read, mut up_write) = tokio::io::split(upstream);
+    if !leftover.is_empty() {
+        let _ = client_write.write_all(&leftover).await;
+    }
+    let c2u = tokio::io::copy(&mut client_read, &mut up_write);
+    let u2c = tokio::io::copy(&mut up_read, &mut client_write);
+    let _ = tokio::join!(c2u, u2c);
 }
 
 async fn health_handler() -> Response {
@@ -689,7 +836,7 @@ async fn play_handler(State(state): State<SpawnProxy>, Path(slug): Path<String>)
 
 async fn proxy_handler(
     State(state): State<SpawnProxy>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
 ) -> Result<Response, (StatusCode, String)> {
     let method = req.method().clone();
     // Keep the query string: /_next/image?url=... and /api/share/card-word?link=... need it.
@@ -699,6 +846,34 @@ async fn proxy_handler(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
     let headers = req.headers().clone();
+
+    // Tunnel WebSocket upgrades to the matching Spawn host.
+    let is_ws = headers
+        .get("upgrade")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    if is_ws {
+        if let Some(on_upgrade) = req.extensions_mut().remove::<OnUpgrade>() {
+            let (host, ws_path) = ws_upstream(&path);
+            let headers = headers.clone();
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _ = state;
+                match on_upgrade.await {
+                    Ok(upgraded) => tunnel_websocket(upgraded, host, ws_path, headers).await,
+                    Err(_) => {}
+                }
+            });
+            return Ok(Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .body(Body::empty())
+                .unwrap());
+        }
+    }
+
     let body = axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
