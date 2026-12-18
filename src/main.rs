@@ -1,18 +1,25 @@
 use axum::{
     body::{Body, Bytes},
-    extract::State,
+    extract::{Path, State},
     http::header::HeaderValue,
     http::HeaderMap,
     http::Method,
+    http::StatusCode,
     response::Response,
-    routing::{any, get},
-    Router,
+    routing::{any, get, post},
+    Json, Router,
 };
 use reqwest::Client as HttpClient;
+use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::time::Duration;
+
+mod store;
+use store::{hash_password, new_token, verify_password, Store, User};
 
 const SPAWN_HOST: &str = "www.spawn.co";
 const SPAWN_SCHEME: &str = "https";
+const SESSION_COOKIE: &str = "spawn_sid";
 
 fn spawn_url(path: &str) -> String {
     format!("{}://{}{}", SPAWN_SCHEME, SPAWN_HOST, path)
@@ -21,6 +28,7 @@ fn spawn_url(path: &str) -> String {
 #[derive(Clone)]
 struct SpawnProxy {
     client: HttpClient,
+    store: Store,
 }
 
 impl SpawnProxy {
@@ -223,7 +231,7 @@ fn rewrite_text(text: &str) -> String {
 
 async fn health_handler() -> Response {
     Response::builder()
-        .status(axum::http::StatusCode::OK)
+        .status(StatusCode::OK)
         .header("content-type", "text/plain; charset=utf-8")
         .body(Body::from("ok"))
         .unwrap()
@@ -232,17 +240,323 @@ async fn health_handler() -> Response {
 async fn hub_handler() -> Response {
     let html = include_str!("hub.html");
     Response::builder()
-        .status(axum::http::StatusCode::OK)
+        .status(StatusCode::OK)
         .header("content-type", "text/html; charset=utf-8")
         .header("content-length", html.len())
         .body(Body::from(html))
         .unwrap()
 }
 
+async fn studio_handler() -> Response {
+    let html = include_str!("studio.html");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/html; charset=utf-8")
+        .header("content-length", html.len())
+        .body(Body::from(html))
+        .unwrap()
+}
+
+fn json_response(status: StatusCode, body: Value, cookie: Option<String>) -> Response {
+    let text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("content-length", text.len())
+        .header("cache-control", "no-store");
+    if let Some(c) = cookie {
+        builder = builder.header("set-cookie", c);
+    }
+    builder.body(Body::from(text)).unwrap()
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all("cookie").iter() {
+        let Ok(text) = value.to_str() else { continue };
+        for part in text.split(';') {
+            let part = part.trim();
+            if let Some(tok) = part.strip_prefix("spawn_sid=") {
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn secure_cookies(headers: &HeaderMap) -> bool {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if proto.eq_ignore_ascii_case("https") {
+        return true;
+    }
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    !(host.starts_with("localhost") || host.starts_with("127.0.0.1"))
+}
+
+fn session_cookie(token: &str, headers: &HeaderMap) -> String {
+    let secure = if secure_cookies(headers) { "; Secure" } else { "" };
+    format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{}",
+        SESSION_COOKIE, token, secure
+    )
+}
+
+fn clear_cookie(headers: &HeaderMap) -> String {
+    let secure = if secure_cookies(headers) { "; Secure" } else { "" };
+    format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
+        SESSION_COOKIE, "", secure
+    )
+}
+
+async fn current_user(state: &SpawnProxy, headers: &HeaderMap) -> Option<User> {
+    let token = cookie_token(headers)?;
+    state.store.user_by_session(&token).await.ok().flatten()
+}
+
+fn bad_request(error: &str) -> Response {
+    json_response(StatusCode::BAD_REQUEST, json!({ "error": error }), None)
+}
+
+async fn signup_api(
+    State(state): State<SpawnProxy>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    let ok_name = (3..=20).contains(&username.len())
+        && username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !ok_name {
+        return bad_request("bad_username");
+    }
+    if !(6..=200).contains(&password.len()) {
+        return bad_request("bad_password");
+    }
+    let hash = match hash_password(password) {
+        Ok(h) => h,
+        Err(e) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }), None),
+    };
+    let user = match state.store.create_user(&username, &hash).await {
+        Ok(u) => u,
+        Err(e) if e == "username_taken" => {
+            return json_response(StatusCode::CONFLICT, json!({ "error": "username_taken" }), None)
+        }
+        Err(e) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }), None),
+    };
+    let token = new_token();
+    if let Err(e) = state.store.create_session(&token, user.id).await {
+        return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }), None);
+    }
+    json_response(
+        StatusCode::OK,
+        json!({ "user": { "id": user.id, "username": user.username } }),
+        Some(session_cookie(&token, &headers)),
+    )
+}
+
+async fn login_api(
+    State(state): State<SpawnProxy>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if username.is_empty() || password.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, json!({ "error": "missing_fields" }), None);
+    }
+    let user = match state.store.find_user_by_name(&username).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "wrong_username_or_password" }),
+                None,
+            )
+        }
+        Err(e) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }), None),
+    };
+    if !verify_password(password, &user.pass_hash) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "wrong_username_or_password" }),
+            None,
+        );
+    }
+    let token = new_token();
+    if let Err(e) = state.store.create_session(&token, user.id).await {
+        return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }), None);
+    }
+    json_response(
+        StatusCode::OK,
+        json!({ "user": { "id": user.id, "username": user.username } }),
+        Some(session_cookie(&token, &headers)),
+    )
+}
+
+async fn logout_api(State(state): State<SpawnProxy>, headers: HeaderMap) -> Response {
+    if let Some(token) = cookie_token(&headers) {
+        let _ = state.store.delete_session(&token).await;
+    }
+    json_response(StatusCode::OK, json!({ "ok": true }), Some(clear_cookie(&headers)))
+}
+
+async fn me_api(State(state): State<SpawnProxy>, headers: HeaderMap) -> Response {
+    match current_user(&state, &headers).await {
+        Some(u) => json_response(
+            StatusCode::OK,
+            json!({ "user": { "id": u.id, "username": u.username } }),
+            None,
+        ),
+        None => json_response(StatusCode::OK, json!({ "user": null }), None),
+    }
+}
+
+async fn games_list_api(State(state): State<SpawnProxy>) -> Response {
+    match state.store.list_games().await {
+        Ok(games) => {
+            let items: Vec<Value> = games
+                .into_iter()
+                .map(|g| {
+                    json!({
+                        "slug": g.slug,
+                        "title": g.title,
+                        "description": g.description,
+                        "author": g.author,
+                        "created_at": g.created_at,
+                        "play": format!("/play/{}", g.slug)
+                    })
+                })
+                .collect();
+            json_response(StatusCode::OK, json!({ "games": items }), None)
+        }
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }), None),
+    }
+}
+
+fn slugify(title: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for c in title.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    let base: String = trimmed.chars().take(40).collect();
+    if base.is_empty() { "game".to_string() } else { base }
+}
+
+async fn games_create_api(
+    State(state): State<SpawnProxy>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(user) = current_user(&state, &headers).await else {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "please_log_in_first" }),
+            None,
+        );
+    };
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let description = body.get("description").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let html = body.get("html").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if title.is_empty() || title.len() > 60 {
+        return bad_request("bad_title");
+    }
+    if description.len() > 300 {
+        return bad_request("bad_description");
+    }
+    if html.trim().len() < 20 || html.len() > 500_000 {
+        return bad_request("bad_game_code");
+    }
+    let base = slugify(&title);
+    let suffix = new_token();
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let slug = if attempt == 0 {
+            format!("{}-{}", base, &suffix[..6])
+        } else {
+            format!("{}-{}", base, &new_token()[..8])
+        };
+        match state
+            .store
+            .create_game(user.id, &user.username, &slug, &title, &description, &html)
+            .await
+        {
+            Ok(game) => {
+                return json_response(
+                    StatusCode::OK,
+                    json!({ "game": {
+                        "slug": game.slug,
+                        "title": game.title,
+                        "description": game.description,
+                        "author": game.author,
+                        "play": format!("/play/{}", game.slug)
+                    }}),
+                    None,
+                )
+            }
+            Err(e) if e == "slug_taken" => {
+                last_err = e;
+                continue;
+            }
+            Err(e) => {
+                return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }), None)
+            }
+        }
+    }
+    json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "error": if last_err.is_empty() { "could_not_create_game".to_string() } else { last_err } }),
+        None,
+    )
+}
+
+async fn play_handler(State(state): State<SpawnProxy>, Path(slug): Path<String>) -> Response {
+    match state.store.get_game(&slug).await {
+        Ok(Some(game)) => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/html; charset=utf-8")
+            .header("content-length", game.html.len())
+            .header("cache-control", "no-store")
+            .header(
+                "content-security-policy",
+                "sandbox allow-scripts allow-forms allow-modals allow-pointer-lock allow-popups allow-downloads allow-presentation",
+            )
+            .body(Body::from(game.html))
+            .unwrap(),
+        Ok(None) => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header("content-type", "text/html; charset=utf-8")
+            .body(Body::from(
+                "<!doctype html><body style=\"font-family:sans-serif;padding:24px\"><h1>Game not found</h1><p><a href=\"/hub\">Back to the hub</a></p></body>",
+            ))
+            .unwrap(),
+        Err(e) => Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header("content-type", "text/plain; charset=utf-8")
+            .body(Body::from(format!("Could not load game: {}", e)))
+            .unwrap(),
+    }
+}
+
 async fn proxy_handler(
     State(state): State<SpawnProxy>,
     req: axum::extract::Request,
-) -> Result<Response, (axum::http::StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let method = req.method().clone();
     // Keep the query string: /_next/image?url=... and /api/share/card-word?link=... need it.
     let path = req
@@ -253,21 +567,21 @@ async fn proxy_handler(
     let headers = req.headers().clone();
     let body = axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024)
         .await
-        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     if path.starts_with("/__wall") {
         let wall_path = path.strip_prefix("/__wall").unwrap_or("/");
         let url = format!("https://wall.spawn.co{}", wall_path);
         match state.client.get(&url).send().await {
             Ok(resp) => {
                 let status = resp.status();
-                let body = resp.bytes().await.map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e.to_string()))?;
+                let body = resp.bytes().await.map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
                 Ok(Response::builder()
                     .status(status)
                     .header("content-type", "text/html; charset=utf-8")
                     .body(Body::from(body))
                     .unwrap())
             }
-            Err(e) => Err((axum::http::StatusCode::BAD_GATEWAY, e.to_string())),
+            Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
         }
     } else if path.starts_with("/__h/") {
         let rest = path.strip_prefix("/__h/").unwrap_or("/");
@@ -279,20 +593,20 @@ async fn proxy_handler(
             Ok(resp) => {
                 let status = resp.status();
                 let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
-                let body = resp.bytes().await.map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e.to_string()))?;
+                let body = resp.bytes().await.map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
                 Ok(Response::builder()
                     .status(status)
                     .header("content-type", ct)
                     .body(Body::from(body))
                     .unwrap())
             }
-            Err(e) => Err((axum::http::StatusCode::BAD_GATEWAY, e.to_string())),
+            Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
         }
     } else {
         state
             .fetch(&method, &path, &headers, body)
             .await
-            .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e))
     }
 }
 
@@ -303,12 +617,26 @@ async fn main() {
         .build()
         .unwrap();
 
-    let proxy = SpawnProxy { client };
+    let data_file = std::env::var("DATA_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("spawn-data.json"));
+    let store = Store::new(std::env::var("DATABASE_URL").ok(), data_file).await;
+
+    let proxy = SpawnProxy { client, store };
 
     let app = Router::new()
         .route("/healthz", get(health_handler))
         .route("/hub", get(hub_handler))
         .route("/hub/", get(hub_handler))
+        .route("/studio", get(studio_handler))
+        .route("/studio/", get(studio_handler))
+        .route("/play/{slug}", get(play_handler))
+        .route("/api/account/signup", post(signup_api))
+        .route("/api/account/login", post(login_api))
+        .route("/api/account/logout", post(logout_api))
+        .route("/api/account/me", get(me_api))
+        .route("/api/games", get(games_list_api))
+        .route("/api/games", post(games_create_api))
         .route("/", any(proxy_handler))
         .fallback(any(proxy_handler))
         .with_state(proxy);
