@@ -23,6 +23,7 @@ mod store;
 use store::{hash_password, new_token, verify_password, Store, User};
 
 const SPAWN_HOST: &str = "www.spawn.co";
+const UPSTREAM_HOST: &str = "spawn-upstream-h7vhp7.freebuff.site";
 const SPAWN_SCHEME: &str = "https";
 const SESSION_COOKIE: &str = "spawn_sid";
 // Public address of this site. OAuth redirects are sent back here.
@@ -36,7 +37,7 @@ const EXTRA_ALLOWED_HOSTS: [&str; 3] = [
 ];
 
 fn spawn_url(path: &str) -> String {
-    format!("{}://{}{}", SPAWN_SCHEME, SPAWN_HOST, path)
+    format!("{}://{}{}", SPAWN_SCHEME, UPSTREAM_HOST, path)
 }
 
 #[derive(Clone)]
@@ -358,7 +359,7 @@ fn rewrite_text(text: &str) -> String {
     s = s.replace("https://play.spawn.co", &format!("{}//__h/play.spawn.co", origin));
 
     // Spawn's sign-in door refuses to open on host names other than spawn.co.
-    // Add this site's host names to that allow-list in that patched script text.
+    // Add this site's host names to that list so sign-in works here too.
     let extra: Vec<String> = EXTRA_ALLOWED_HOSTS
         .iter()
         .map(|h| format!("\"{}\"", h))
@@ -369,34 +370,6 @@ fn rewrite_text(text: &str) -> String {
     );
 
     s
-}
-
-fn ws_upstream(path: &str) -> (String, String) {
-    if path.starts_with("/__wall") {
-        let rest = path.strip_prefix("/__wall").unwrap_or("/");
-        let (p, q) = match rest.find('?') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        };
-        let p = if p.is_empty() { "/" } else { p };
-        return ("wall.spawn.co".to_string(), format!("{}{}", p, q));
-    }
-    if path.starts_with("/__h/") {
-        let rest = path.strip_prefix("/__h/").unwrap_or("/");
-        let (rest_no_q, q) = match rest.find('?') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        };
-        let slash = rest_no_q.find('/').unwrap_or(rest_no_q.len());
-        let host = &rest_no_q[..slash];
-        let sub = if slash < rest_no_q.len() {
-            &rest_no_q[slash..]
-        } else {
-            "/"
-        };
-        return (host.to_string(), format!("{}{}", sub, q));
-    }
-    (SPAWN_HOST.to_string(), path.to_string())
 }
 
 async fn tunnel_websocket(
@@ -855,13 +828,13 @@ async fn proxy_handler(
         .unwrap_or(false);
     if is_ws {
         if let Some(on_upgrade) = req.extensions_mut().remove::<OnUpgrade>() {
-            let (host, ws_path) = ws_upstream(&path);
+            let ws_path = path.clone();
             let headers = headers.clone();
             let state = state.clone();
             tokio::spawn(async move {
                 let _ = state;
                 match on_upgrade.await {
-                    Ok(upgraded) => tunnel_websocket(upgraded, host, ws_path, headers).await,
+                    Ok(upgraded) => tunnel_websocket(upgraded, UPSTREAM_HOST.to_string(), ws_path, headers).await,
                     Err(_) => {}
                 }
             });
