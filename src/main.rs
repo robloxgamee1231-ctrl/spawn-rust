@@ -20,6 +20,15 @@ use store::{hash_password, new_token, verify_password, Store, User};
 const SPAWN_HOST: &str = "www.spawn.co";
 const SPAWN_SCHEME: &str = "https";
 const SESSION_COOKIE: &str = "spawn_sid";
+// Public address of this site. OAuth redirects are sent back here.
+const PUBLIC_ORIGIN: &str = "https://spawn-rust.onrender.com";
+// Spawn's page scripts only allow sign-in on spawn.co. The proxy adds this
+// site's host names to that allow-list in the patched script text.
+const EXTRA_ALLOWED_HOSTS: [&str; 3] = [
+    "spawn-rust.onrender.com",
+    "spawn-rust-h8rqq2.freebuff.site",
+    "spawn-rust-h8rqq2-preview.freebuff.site",
+];
 
 fn spawn_url(path: &str) -> String {
     format!("{}://{}{}", SPAWN_SCHEME, SPAWN_HOST, path)
@@ -42,12 +51,28 @@ impl SpawnProxy {
         let url = spawn_url(path);
         let mut req = self.client.request(method.clone(), &url);
         let mut upstream_referer: Option<String> = None;
+        let mut upstream_cookie: Option<String> = None;
 
         for (name, value) in headers.iter() {
             let name_str = name.as_str().to_lowercase();
             if name_str == "referer" {
                 if let Ok(v) = value.to_str() {
                     upstream_referer = Some(map_referer(v));
+                }
+                continue;
+            }
+            // Pass the browser's spawn.co cookies to spawn.co, but never send
+            // this site's own login cookie (spawn_sid) to another site.
+            if name_str == "cookie" {
+                if let Ok(v) = value.to_str() {
+                    let kept: Vec<&str> = v
+                        .split(';')
+                        .map(|p| p.trim())
+                        .filter(|p| !p.is_empty() && !p.starts_with("spawn_sid="))
+                        .collect();
+                    if !kept.is_empty() {
+                        upstream_cookie = Some(kept.join("; "));
+                    }
                 }
                 continue;
             }
@@ -78,6 +103,12 @@ impl SpawnProxy {
             "referer",
             upstream_referer.unwrap_or_else(|| format!("{}://{}/", SPAWN_SCHEME, SPAWN_HOST)),
         );
+        // spawn.co checks the Origin header on its API routes (sign-in, session,
+        // Savi). The browser sends this site's origin, so send spawn.co's own.
+        req = req.header("origin", format!("{}://{}", SPAWN_SCHEME, SPAWN_HOST));
+        if let Some(c) = upstream_cookie {
+            req = req.header("cookie", c);
+        }
         if !body.is_empty() || !matches!(method, &Method::GET | &Method::HEAD) {
             req = req.body(body);
         }
@@ -91,8 +122,19 @@ impl SpawnProxy {
                 eprintln!("DEBUG: got response for {}, status={}", url, resp.status());
                 let status = resp.status();
                 let mut out_headers = HeaderMap::new();
+                let mut out_cookies: Vec<String> = Vec::new();
                 for (name, value) in resp.headers().iter() {
                     let name_lower = name.as_str().to_lowercase();
+                    // Pass spawn.co cookies to the browser so sign-in and Savi
+                    // sessions stick on this site's domain.
+                    if name_lower == "set-cookie" {
+                        if let Ok(v) = value.to_str() {
+                            if let Some(c) = rewrite_set_cookie(v) {
+                                out_cookies.push(c);
+                            }
+                        }
+                        continue;
+                    }
                     if matches!(
                         name_lower.as_str(),
                         "content-security-policy" | "content-security-policy-report-only" |
@@ -139,6 +181,9 @@ impl SpawnProxy {
                         for (name, value) in out_headers.iter() {
                             builder = builder.header(name, value);
                         }
+                        for c in out_cookies.iter() {
+                            builder = builder.header("set-cookie", c.as_str());
+                        }
                         return builder
                             .body(Body::from(buf))
                             .map_err(|e| e.to_string());
@@ -156,6 +201,9 @@ impl SpawnProxy {
                 }
                 for (name, value) in out_headers.iter() {
                     builder = builder.header(name, value);
+                }
+                for c in out_cookies.iter() {
+                    builder = builder.header("set-cookie", c.as_str());
                 }
                 builder.body(Body::from(body)).map_err(|e| e.to_string())
             }
@@ -191,14 +239,85 @@ fn map_referer(referer: &str) -> String {
     format!("{}://{}{}", SPAWN_SCHEME, SPAWN_HOST, path)
 }
 
-fn map_location(loc: &str) -> String {
-    let o = format!("{}://{}", SPAWN_SCHEME, SPAWN_HOST);
+fn encode_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        let c = b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+// Remove the Domain attribute so the browser stores spawn.co cookies for this
+// site's host name. Other attributes (Secure, HttpOnly, Path, SameSite) stay.
+fn rewrite_set_cookie(raw: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for (i, part) in raw.split(';').enumerate() {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if i > 0 && p.to_ascii_lowercase().starts_with("domain=") {
+            continue;
+        }
+        parts.push(p.to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+fn rewrite_redirect_to(loc: &str) -> String {
+    let encoded = encode_component(PUBLIC_ORIGIN);
     let mut s = loc.to_string();
-    s = s.replace("https://www.spawn.co", &o);
-    s = s.replace("https://spawn.co", &o);
-    s = s.replace("https://wall.spawn.co", &format!("{}//__wall", o));
-    s = s.replace("https://play.spawn.co", &format!("{}//__h/play.spawn.co", o));
+    for prefix in [
+        "redirect_to=https%3A%2F%2Fwww.spawn.co",
+        "redirect_to=https%3A%2F%2Fspawn.co",
+        "redirect_to=https://www.spawn.co",
+        "redirect_to=https://spawn.co",
+    ] {
+        if s.contains(prefix) {
+            s = s.replace(prefix, &format!("redirect_to={}", encoded));
+        }
+    }
     s
+}
+
+fn split_host_path(url: &str) -> Option<(&str, &str)> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    match rest.find('/') {
+        Some(i) => Some((&rest[..i], &rest[i..])),
+        None => Some((rest, "/")),
+    }
+}
+
+fn map_location(loc: &str) -> String {
+    let with_redirect = rewrite_redirect_to(loc);
+    let Some((host, _)) = split_host_path(loc) else {
+        return with_redirect;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let Some((_, path)) = split_host_path(&with_redirect) else {
+        return with_redirect;
+    };
+    if host_lower == SPAWN_HOST || host_lower == "spawn.co" {
+        return path.to_string();
+    }
+    if host_lower == "wall.spawn.co" {
+        return format!("/__wall{}", path);
+    }
+    if host_lower.ends_with(".spawn.co") {
+        return format!("/__h/{}{}", host_lower, path);
+    }
+    with_redirect
 }
 
 fn is_textual(content_type: &str) -> bool {
@@ -225,6 +344,17 @@ fn rewrite_text(text: &str) -> String {
     s = s.replace("https://spawn.co", &origin);
     s = s.replace("https://wall.spawn.co", &format!("{}//__wall", origin));
     s = s.replace("https://play.spawn.co", &format!("{}//__h/play.spawn.co", origin));
+
+    // Spawn's sign-in door refuses to open on host names other than spawn.co.
+    // Add this site's host names to that list so sign-in works here too.
+    let extra: Vec<String> = EXTRA_ALLOWED_HOSTS
+        .iter()
+        .map(|h| format!("\"{}\"", h))
+        .collect();
+    s = s.replace(
+        "let o=[\"spawn.co\"]",
+        &format!("let o=[\"spawn.co\",{}]", extra.join(",")),
+    );
 
     s
 }
@@ -614,6 +744,8 @@ async fn proxy_handler(
 async fn main() {
     let client = HttpClient::builder()
         .timeout(Duration::from_secs(30))
+        // Hand redirects (sign-in, OAuth) to the browser so it follows them.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
 
