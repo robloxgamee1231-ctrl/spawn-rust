@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spawn Studio — make a game</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d12; --panel:#141821; --line:#252b38; --text:#eef1f6; --muted:#9aa4b6; --accent:#ffd23f; --accent-text:#111; --bad:#ff7b72; --good:#6ee7a8; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, Arial, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 18px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  .brand { font-weight: 800; letter-spacing: .08em; font-size: 15px; }
+  .brand span { color: var(--accent); }
+  .spacer { flex: 1; }
+  a.btn, button.btn { appearance: none; border: 1px solid var(--line); background: #1c2230; color: var(--text); border-radius: 9px; padding: 8px 12px; font-size: 13px; font-weight: 600; text-decoration: none; cursor: pointer; }
+  a.btn:hover, button.btn:hover { border-color: #3a4560; background: #232b3d; }
+  button.btn.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  main { max-width: 1080px; margin: 0 auto; padding: 20px 16px 60px; display: grid; gap: 18px; grid-template-columns: 320px 1fr; align-items: start; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); margin: 0 0 12px; }
+  p.note { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 0 0 12px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input, textarea { width: 100%; background: #0b0e14; border: 1px solid var(--line); color: var(--text); border-radius: 9px; padding: 9px 10px; font-size: 13px; font-family: inherit; }
+  textarea#code { min-height: 420px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45; white-space: pre; overflow: auto; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+  .tabs button { flex: 1; }
+  .tabs button.active { border-color: var(--accent); color: var(--accent); }
+  .msg { font-size: 13px; margin-top: 10px; min-height: 18px; }
+  .msg.bad { color: var(--bad); }
+  .msg.good { color: var(--good); }
+  .who { font-size: 13px; margin: 0 0 10px; }
+  .who b { color: var(--accent); }
+  ul.games { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  ul.games li { border: 1px solid var(--line); border-radius: 12px; padding: 12px; background: #10141c; display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+  ul.games b { display: block; font-size: 14px; }
+  ul.games small { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .hidden { display: none !important; }
+  .ok { color: var(--accent); font-weight: 800; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">SPAWN<span>.</span>STUDIO</div>
+  <div class="spacer"></div>
+  <a class="btn" href="/hub">Hub</a>
+  <a class="btn" href="/" target="_blank" rel="noopener">Spawn home</a>
+</header>
+<main>
+  <div>
+    <section class="card" id="authCard">
+      <h1 id="authTitle">Create your account</h1>
+      <p class="note" id="authNote">Make an account on this Rust site to save games and play them in the hub.</p>
+      <div class="tabs">
+        <button class="btn active" id="tabSignup" type="button">Sign up</button>
+        <button class="btn" id="tabLogin" type="button">Log in</button>
+      </div>
+      <form id="authForm">
+        <label for="username">Username</label>
+        <input id="username" autocomplete="username" placeholder="player_one" maxlength="20" required>
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" placeholder="At least 6 characters" maxlength="200" required>
+        <div class="row">
+          <button class="btn primary" id="authSubmit" type="submit">Sign up</button>
+        </div>
+      </form>
+      <div class="msg" id="authMsg"></div>
+    </section>
+
+    <section class="card hidden" id="accountCard">
+      <h2>Your account</h2>
+      <p class="who">Logged in as <b id="whoName"></b></p>
+      <div class="row">
+        <a class="btn primary" href="/hub">Go to hub</a>
+        <button class="btn" id="logoutBtn" type="button">Log out</button>
+      </div>
+    </section>
+  </div>
+
+  <div>
+    <section class="card hidden" id="makerCard">
+      <h2>Make a game</h2>
+      <p class="note">Write a full HTML page with your game. It runs in a safe frame on this site. Press Create game, then play it on the hub.</p>
+      <form id="gameForm">
+        <label for="title">Game name</label>
+        <input id="title" placeholder="Star Catcher" maxlength="60" required>
+        <label for="description">Short description</label>
+        <input id="description" placeholder="Catch the stars and beat your best score." maxlength="300">
+        <label for="code">Game HTML (HTML + CSS + JavaScript)</label>
+        <textarea id="code" spellcheck="false"></textarea>
+        <div class="row">
+          <button class="btn primary" id="createBtn" type="submit">Create game</button>
+          <button class="btn" id="starterBtn" type="button">Load starter game</button>
+        </div>
+      </form>
+      <div class="msg" id="gameMsg"></div>
+    </section>
+
+    <section class="card">
+      <h2>Games made on this site</h2>
+      <p class="note" id="gamesEmpty">No games yet. Log in and make the first one.</p>
+      <ul class="games" id="gamesList"></ul>
+    </section>
+  </div>
+</main>
+<script>
+const STARTER = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Star Catcher</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1020; color: #eef1f6; font-family: system-ui, sans-serif; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #hud { position: fixed; top: 12px; left: 14px; font-size: 16px; font-weight: 700; }
+  #hint { position: fixed; bottom: 12px; left: 14px; right: 14px; text-align: center; font-size: 13px; color: #9aa4b6; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">Score: 0</div>
+<div id="hint">Move the mouse or use the arrow keys. Catch the stars. Miss 3 and the game ends.</div>
+<script>
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const hud = document.getElementById("hud");
+let W = 0, H = 0, paddleX = 0;
+const stars = [];
+let score = 0, lives = 3, over = false, last = 0;
+function resize() {
+  W = canvas.width = innerWidth;
+  H = canvas.height = innerHeight;
+  if (!paddleX) paddleX = W / 2;
+}
+addEventListener("resize", resize);
+resize();
+addEventListener("mousemove", (e) => { paddleX = e.clientX; });
+addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft") paddleX -= 50;
+  if (e.key === "ArrowRight") paddleX += 50;
+});
+function reset() {
+  stars.length = 0; score = 0; lives = 3; over = false; hud.textContent = "Score: 0";
+}
+addEventListener("click", () => { if (over) reset(); });
+function loop(t) {
+  const dt = Math.min(0.05, (t - last) / 1000 || 0);
+  last = t;
+  if (!over) {
+    if (Math.random() < dt * 0.9) {
+      stars.push({ x: 30 + Math.random() * (W - 60), y: -20, v: 120 + Math.random() * 160, r: 11 });
+    }
+    for (let i = stars.length - 1; i >= 0; i--) {
+      const s = stars[i];
+      s.y += s.v * dt;
+      const hit = s.y > H - 70 && s.y < H - 35 && Math.abs(s.x - paddleX) < 75;
+      if (hit) { stars.splice(i, 1); score++; hud.textContent = "Score: " + score; }
+      else if (s.y > H + 25) { stars.splice(i, 1); lives--; if (lives <= 0) over = true; }
+    }
+  }
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0b1020"); g.addColorStop(1, "#1a1035");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#ffd23f";
+  for (const s of stars) {
+    ctx.beginPath();
+    for (let k = 0; k < 10; k++) {
+      const a = Math.PI * 2 * k / 10 - Math.PI / 2;
+      const r = k % 2 === 0 ? s.r : s.r * 0.45;
+      ctx.lineTo(s.x + Math.cos(a) * r, s.y + Math.sin(a) * r);
+    }
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = "#5fd38d";
+  ctx.fillRect(paddleX - 70, H - 55, 140, 16);
+  ctx.fillStyle = "#9aa4b6";
+  ctx.font = "16px system-ui";
+  ctx.fillText("Lives: " + "♥".repeat(Math.max(0, lives)), W - 110, 30);
+  if (over) {
+    ctx.fillStyle = "rgba(5,7,10,.78)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#eef1f6"; ctx.textAlign = "center";
+    ctx.font = "bold 34px system-ui";
+    ctx.fillText("Game over", W / 2, H / 2 - 10);
+    ctx.font = "18px system-ui";
+    ctx.fillText("Score " + score + ". Click to play again.", W / 2, H / 2 + 28);
+    ctx.textAlign = "start";
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+<\/script>
+</body>
+</html>`;
+
+const $ = (id) => document.getElementById(id);
+let mode = "signup";
+let me = null;
+
+function setAuthMode(next) {
+  mode = next;
+  const signup = mode === "signup";
+  $("authTitle").textContent = signup ? "Create your account" : "Log in";
+  $("authNote").textContent = signup
+    ? "Make an account on this Rust site to save games and play them in the hub."
+    : "Log in with your account on this Rust site.";
+  $("authSubmit").textContent = signup ? "Sign up" : "Log in";
+  $("tabSignup").classList.toggle("active", signup);
+  $("tabLogin").classList.toggle("active", !signup);
+  $("authMsg").textContent = "";
+  $("authMsg").className = "msg";
+  $("password").setAttribute("autocomplete", signup ? "new-password" : "current-password");
+}
+
+$("tabSignup").addEventListener("click", () => setAuthMode("signup"));
+$("tabLogin").addEventListener("click", () => setAuthMode("login"));
+$("starterBtn").addEventListener("click", () => {
+  $("code").value = STARTER;
+  if (!$("title").value) $("title").value = "Star Catcher";
+  if (!$("description").value) $("description").value = "Catch the stars and beat your best score.";
+});
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", ...(opts.headers || {}) },
+    ...opts,
+  });
+  let data = null;
+  try { data = await res.json(); } catch {}
+  return { res, data };
+}
+
+$("authForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const username = $("username").value.trim();
+  const password = $("password").value;
+  const msg = $("authMsg");
+  msg.className = "msg";
+  msg.textContent = "Please wait...";
+  const path = mode === "signup" ? "/api/account/signup" : "/api/account/login";
+  try {
+    const { res, data } = await api(path, { method: "POST", body: JSON.stringify({ username, password }) });
+    if (!res.ok) {
+      const err = (data && data.error) || "Request failed";
+      const text = {
+        username_taken: "That username is already taken.",
+        bad_username: "Use 3 to 20 letters, numbers, _ or -.",
+        bad_password: "Use a password with 6 or more characters.",
+        wrong_username_or_password: "Wrong username or password.",
+      }[err] || err;
+      msg.className = "msg bad";
+      msg.textContent = text;
+      return;
+    }
+    msg.className = "msg good";
+    msg.textContent = mode === "signup" ? "Account made. Logging you in..." : "Logged in.";
+    $("password").value = "";
+    await refresh();
+  } catch (err) {
+    msg.className = "msg bad";
+    msg.textContent = "Could not reach the server.";
+  }
+});
+
+$("logoutBtn").addEventListener("click", async () => {
+  await api("/api/account/logout", { method: "POST", body: "{}" });
+  await refresh();
+});
+
+$("gameForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const msg = $("gameMsg");
+  msg.className = "msg";
+  msg.textContent = "Saving...";
+  const body = {
+    title: $("title").value.trim(),
+    description: $("description").value.trim(),
+    html: $("code").value,
+  };
+  try {
+    const { res, data } = await api("/api/games", { method: "POST", body: JSON.stringify(body) });
+    if (!res.ok) {
+      msg.className = "msg bad";
+      msg.textContent = (data && data.error) || "Could not create the game.";
+      return;
+    }
+    msg.className = "msg good";
+    msg.innerHTML = 'Game created: <a href="/play/' + encodeURIComponent(data.game.slug) + '" target="_blank" rel="noopener">' + escapeHtml(data.game.title) + '</a> (open it on the hub too)';
+    $("title").value = "";
+    $("description").value = "";
+    await loadGames();
+  } catch (err) {
+    msg.className = "msg bad";
+    msg.textContent = "Could not reach the server.";
+  }
+});
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function loadGames() {
+  try {
+    const { data } = await api("/api/games");
+    const games = (data && data.games) || [];
+    const list = $("gamesList");
+    list.innerHTML = "";
+    $("gamesEmpty").classList.toggle("hidden", games.length > 0);
+    for (const g of games) {
+      const li = document.createElement("li");
+      const left = document.createElement("div");
+      const b = document.createElement("b");
+      b.textContent = g.title;
+      const small = document.createElement("small");
+      small.textContent = "by " + g.author + (g.description ? " · " + g.description : "");
+      left.appendChild(b);
+      left.appendChild(small);
+      const link = document.createElement("a");
+      link.className = "btn primary";
+      link.href = "/hub#play=" + encodeURIComponent("/play/" + g.slug);
+      link.textContent = "Play";
+      li.appendChild(left);
+      li.appendChild(link);
+      list.appendChild(li);
+    }
+  } catch (err) {
+    $("gamesEmpty").textContent = "Could not load games.";
+  }
+}
+
+async function refresh() {
+  const { res, data } = await api("/api/account/me");
+  me = res.ok && data ? data.user : null;
+  const loggedIn = !!me;
+  $("authCard").classList.toggle("hidden", loggedIn);
+  $("accountCard").classList.toggle("hidden", !loggedIn);
+  $("makerCard").classList.toggle("hidden", !loggedIn);
+  if (loggedIn) {
+    $("whoName").textContent = me.username;
+    if (!$("code").value) $("code").value = STARTER;
+  }
+  await loadGames();
+}
+
+setAuthMode("signup");
+if (!$("code").value) $("code").value = STARTER;
+refresh();
+</script>
+</body>
+</html>
