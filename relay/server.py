@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = os.environ.get("RELAY_KEY", "")
 ALLOWED_HOSTS = {"www.spawn.co", "spawn.co", "kiln.spawn.co"}
+PAGES = {"/sign-in", "/sign-up", "/forgot-password"}
 HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host",
@@ -42,7 +43,12 @@ class Handler(BaseHTTPRequestHandler):
         if host not in ALLOWED_HOSTS:
             return self._reply(400, b"bad host\n")
         p = path.split("?", 1)[0]
-        if not (p.startswith("/auth/") or p == "/auth" or p.startswith("/api/auth")):
+        if not (
+            p.startswith("/auth/")
+            or p == "/auth"
+            or p.startswith("/api/auth")
+            or p in PAGES
+        ):
             return self._reply(404, b"not found\n")
         n = int(self.headers.get("content-length") or 0)
         body = self.rfile.read(n) if n > 0 else None
