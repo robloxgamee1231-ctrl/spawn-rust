@@ -37,7 +37,7 @@ class Handler(BaseHTTPRequestHandler):
     def _do(self):
         raw = self.path
         clean = raw.split("?", 1)[0]
-        if clean == "/health":
+        if clean in ("/health", "/healthz"):
             return self._reply(200, b"ok\n")
         if not KEY or self.headers.get("x-relay-key", "") != KEY:
             return self._reply(403, b"forbidden\n")
