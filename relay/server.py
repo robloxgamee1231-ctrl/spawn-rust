@@ -3,12 +3,18 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = os.environ.get("RELAY_KEY", "")
-ALLOWED_HOSTS = {"www.spawn.co", "spawn.co", "kiln.spawn.co"}
-PAGES = {"/sign-in", "/sign-up", "/forgot-password"}
+ALLOWED_HOSTS = {
+    "www.spawn.co",
+    "spawn.co",
+    "kiln.spawn.co",
+    "wall.spawn.co",
+    "play.spawn.co",
+    "play.bigspawn.net",
+}
 HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host",
-    "content-length", "accept-encoding",
+    "content-length", "accept-encoding", "x-relay-key",
 }
 
 
@@ -22,14 +28,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
         self.end_headers()
+        self.close_connection = True
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def _do(self):
         raw = self.path
         clean = raw.split("?", 1)[0]
-        if clean == "/healthz":
+        if clean == "/health":
             return self._reply(200, b"ok\n")
         if not KEY or self.headers.get("x-relay-key", "") != KEY:
             return self._reply(403, b"forbidden\n")
@@ -42,14 +50,6 @@ class Handler(BaseHTTPRequestHandler):
             path = "/" if slash < 0 else rest[slash:]
         if host not in ALLOWED_HOSTS:
             return self._reply(400, b"bad host\n")
-        p = path.split("?", 1)[0]
-        if not (
-            p.startswith("/auth/")
-            or p == "/auth"
-            or p.startswith("/api/auth")
-            or p in PAGES
-        ):
-            return self._reply(404, b"not found\n")
         n = int(self.headers.get("content-length") or 0)
         body = self.rfile.read(n) if n > 0 else None
         if self.command in ("GET", "HEAD"):
@@ -64,24 +64,44 @@ class Handler(BaseHTTPRequestHandler):
         headers["Accept-Encoding"] = "identity"
         if "Origin" not in headers:
             headers["Origin"] = "https://www.spawn.co"
+        conn = None
+        started = False
         try:
-            conn = http.client.HTTPSConnection(host, 443, timeout=45)
+            conn = http.client.HTTPSConnection(host, 443, timeout=120)
             conn.request(self.command, path, body=body, headers=headers)
             resp = conn.getresponse()
-            data = resp.read()
             self.send_response(resp.status, resp.reason)
+            started = True
             for k, v in resp.getheaders():
                 lk = k.lower()
                 if lk in ("transfer-encoding", "connection", "content-length", "content-encoding"):
                     continue
                 self.send_header(k, v)
-            self.send_header("Content-Length", str(len(data)))
+            length = resp.getheader("content-length")
+            if length is not None and not resp.chunked:
+                self.send_header("Content-Length", length)
+            else:
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.end_headers()
             if self.command != "HEAD":
-                self.wfile.write(data)
-            conn.close()
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
         except Exception as e:
-            self._reply(502, ("relay error: " + str(e)).encode())
+            if not started:
+                try:
+                    self._reply(502, ("relay error: " + str(e)).encode())
+                except Exception:
+                    pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def do_GET(self):
         self._do()
