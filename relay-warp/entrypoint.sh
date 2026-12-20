@@ -18,7 +18,9 @@ if [ -s wgcf-profile.conf ]; then
 fi
 
 if [ -s wireproxy.conf ]; then
-  /usr/local/bin/wireproxy -c /tmp/warp/wireproxy.conf -i 127.0.0.1:9080 -s > /tmp/warp/wireproxy.log 2>&1 &
+  /usr/local/bin/wireproxy -c /tmp/warp/wireproxy.conf -i 127.0.0.1:9080 &
+  echo "started wireproxy pid $!"
+  sleep 3
 fi
 
 export UPSTREAM_PROXY="http://127.0.0.1:25345"
