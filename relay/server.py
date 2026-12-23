@@ -180,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command != "HEAD":
                 while True:
-                    chunk = resp.read(65536)
+                    chunk = resp.read1(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
