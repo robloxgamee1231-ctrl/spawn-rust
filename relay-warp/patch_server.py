@@ -148,10 +148,10 @@ sub(
 )
 
 sub(
-    r'''            conn = http.client.HTTPSConnection(host, 443, timeout=120)
-            conn.request(self.command, path, body=body, headers=headers)''',
-    r'''            conn = UpstreamHTTPSConnection(host, 443, timeout=120)
-            conn.request(self.command, path, body=body, headers=headers)''',
+    r'''def _new_conn(host):
+    return http.client.HTTPSConnection(host, 443, timeout=120)''',
+    r'''def _new_conn(host):
+    return UpstreamHTTPSConnection(host, 443, timeout=120)''',
 )
 
 open(dst, "w", encoding="utf-8", newline="\n").write(text)
