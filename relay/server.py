@@ -159,11 +159,26 @@ class Handler(BaseHTTPRequestHandler):
         if "Origin" not in headers:
             headers["Origin"] = "https://www.spawn.co"
         conn = None
+        reusable = False
         started = False
         try:
-            conn = http.client.HTTPSConnection(host, 443, timeout=120)
-            conn.request(self.command, path, body=body, headers=headers)
-            resp = conn.getresponse()
+            conn = _take_conn(host)
+            if conn is not None:
+                try:
+                    conn.request(self.command, path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                except Exception:
+                    # A pooled connection can be closed by the server while it
+                    # sits idle; drop it and open a fresh one.
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+            if conn is None:
+                conn = _new_conn(host)
+                conn.request(self.command, path, body=body, headers=headers)
+                resp = conn.getresponse()
             self.send_response(resp.status, resp.reason)
             started = True
             for k, v in resp.getheaders():
@@ -178,12 +193,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.send_header("Connection", "close")
             self.end_headers()
-            if self.command != "HEAD":
+            if self.command == "HEAD":
+                resp.read()
+            else:
                 while True:
                     chunk = resp.read1(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+            # The whole body was sent and read, so the upstream connection can
+            # serve the next request while the server keeps it open.
+            if not resp.will_close and conn.sock is not None and resp.isclosed():
+                reusable = True
         except Exception as e:
             if not started:
                 try:
@@ -192,10 +213,13 @@ class Handler(BaseHTTPRequestHandler):
                     pass
         finally:
             if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
+                if reusable and _put_conn(host, conn):
                     pass
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     def do_GET(self):
         self._do()
@@ -217,6 +241,42 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self._do()
+
+
+import queue
+import threading
+
+# A new TLS connection through the WARP tunnel costs several round trips.
+# Fully read connections are kept per host and reused by later requests.
+_POOL = {}
+_POOL_LOCK = threading.Lock()
+
+
+def _new_conn(host):
+    return http.client.HTTPSConnection(host, 443, timeout=120)
+
+
+def _pool_for(host):
+    with _POOL_LOCK:
+        q = _POOL.get(host)
+        if q is None:
+            q = _POOL[host] = queue.LifoQueue(maxsize=8)
+        return q
+
+
+def _take_conn(host):
+    try:
+        return _pool_for(host).get_nowait()
+    except queue.Empty:
+        return None
+
+
+def _put_conn(host, conn):
+    try:
+        _pool_for(host).put_nowait(conn)
+        return True
+    except queue.Full:
+        return False
 
 
 if __name__ == "__main__":
