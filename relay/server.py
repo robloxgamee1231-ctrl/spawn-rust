@@ -1,8 +1,10 @@
+import gzip
 import http.client
 import os
 import select
 import socket
 import ssl
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = os.environ.get("RELAY_KEY", "")
@@ -19,6 +21,20 @@ HOP = {
     "te", "trailers", "transfer-encoding", "upgrade", "host",
     "content-length", "accept-encoding", "x-relay-key",
 }
+def _is_text(ctype):
+    c = (ctype or "").lower()
+    if "text/event-stream" in c:
+        return False
+    return (
+        c.startswith("text/")
+        or "javascript" in c
+        or "json" in c
+        or "xml" in c
+        or "x-component" in c
+        or "manifest" in c
+    )
+
+
 WS_SKIP = {
     "host", "connection", "upgrade", "content-length", "accept-encoding",
     "cdn-loop", "forwarded", "true-client-ip", "via", "x-real-ip", "origin",
@@ -155,7 +171,10 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             headers[k] = v
         headers["Host"] = host
-        headers["Accept-Encoding"] = "identity"
+        # Ask Spawn for gzip. The Cloudflare Worker gets the compressed bytes
+        # (marked in x-relay-content-encoding) and decodes them, so the
+        # Railway-to-Cloudflare hop carries about a fifth of the bytes.
+        headers["Accept-Encoding"] = "gzip"
         if "Origin" not in headers:
             headers["Origin"] = "https://www.spawn.co"
         conn = None
@@ -179,6 +198,12 @@ class Handler(BaseHTTPRequestHandler):
                 conn = _new_conn(host)
                 conn.request(self.command, path, body=body, headers=headers)
                 resp = conn.getresponse()
+            enc = (resp.getheader("content-encoding") or "").lower().strip()
+            ctype = resp.getheader("content-type")
+            # Pass gzip through for text, without a real Content-Encoding header:
+            # then nothing between here and the Worker decodes it early, and
+            # the Worker knows the bytes from x-relay-content-encoding.
+            keep_gzip = enc == "gzip" and _is_text(ctype)
             self.send_response(resp.status, resp.reason)
             started = True
             for k, v in resp.getheaders():
@@ -186,8 +211,10 @@ class Handler(BaseHTTPRequestHandler):
                 if lk in ("transfer-encoding", "connection", "content-length", "content-encoding"):
                     continue
                 self.send_header(k, v)
+            if keep_gzip:
+                self.send_header("x-relay-content-encoding", "gzip")
             length = resp.getheader("content-length")
-            if length is not None and not resp.chunked:
+            if length is not None and not resp.chunked and (keep_gzip or not enc):
                 self.send_header("Content-Length", length)
             else:
                 self.close_connection = True
@@ -195,12 +222,26 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command == "HEAD":
                 resp.read()
-            else:
+            elif keep_gzip or not enc:
                 while True:
                     chunk = resp.read1(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+            else:
+                # A compressed type we do not pass through (not text): decode
+                # it here so the Worker always sees plain bytes.
+                raw = resp.read()
+                try:
+                    if enc == "gzip":
+                        raw = gzip.decompress(raw)
+                    elif enc == "deflate":
+                        raw = zlib.decompress(raw)
+                    else:
+                        raw = b""
+                except Exception:
+                    raw = b""
+                self.wfile.write(raw)
             # The whole body was sent and read, so the upstream connection can
             # serve the next request while the server keeps it open.
             if not resp.will_close and conn.sock is not None and resp.isclosed():
